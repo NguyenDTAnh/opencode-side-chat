@@ -1,4 +1,4 @@
-import { createKeyed, usePlugin, type MountedSession } from "@opencode/plugin/gui"
+import { createKeyed, usePlugin, type IconName, type MountedSession } from "@opencode/plugin/gui"
 import type {
   SessionMessageAssistant,
   SessionMessageAssistantReasoning,
@@ -204,6 +204,155 @@ function QuoteEditor(props: {
   )
 }
 
+/** Floating "Quote" toolbar above selected text in the side chat, matching OpenCode Desktop's `timeline-quote`. */
+function SelectionQuoteToolbar(props: {
+  readonly container: () => HTMLElement | undefined
+  readonly scroller: () => HTMLElement | undefined
+  readonly onQuote: (text: string, comment: boolean) => void
+}) {
+  const ctx = usePlugin()
+  const [picked, setPicked] = createSignal<{ text: string; top: number; bottom: number; centerX: number } | undefined>()
+  const [size, setSize] = createSignal({ width: 0, height: 0 })
+  let dragging = false
+  let toolbarEl: HTMLDivElement | undefined
+
+  const read = () => {
+    if (dragging) return
+    const host = props.container()
+    const scroll = props.scroller()
+    if (!host || !scroll) {
+      setPicked(undefined)
+      return
+    }
+    const sel = window.getSelection()
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      setPicked(undefined)
+      return
+    }
+    const text = sel.toString().trim()
+    if (!text) {
+      setPicked(undefined)
+      return
+    }
+    const range = sel.getRangeAt(0)
+    const anchor = sel.anchorNode instanceof Element ? sel.anchorNode : sel.anchorNode?.parentElement
+    const focus = sel.focusNode instanceof Element ? sel.focusNode : sel.focusNode?.parentElement
+    if (!anchor || !focus || !host.contains(anchor) || !host.contains(focus)) {
+      setPicked(undefined)
+      return
+    }
+    if (anchor.closest("input, textarea, select, [contenteditable=''], [contenteditable='true']")) {
+      setPicked(undefined)
+      return
+    }
+    const rect = range.getBoundingClientRect()
+    const bounds = scroll.getBoundingClientRect()
+    if ((!rect.width && !rect.height) || rect.bottom <= bounds.top || rect.top >= bounds.bottom) {
+      setPicked(undefined)
+      return
+    }
+    const top = Math.max(rect.top, bounds.top)
+    const bottom = Math.min(rect.bottom, bounds.bottom)
+    const left = Math.max(rect.left, bounds.left)
+    const right = Math.min(rect.right, bounds.right)
+    setPicked({ text, top, bottom, centerX: (left + right) / 2 })
+  }
+
+  onMount(() => {
+    const onPointerDown = (event: PointerEvent) => {
+      if (toolbarEl?.contains(event.target as Node)) return
+      dragging = true
+      setPicked(undefined)
+    }
+    const onPointerUp = () => {
+      if (!dragging) return
+      dragging = false
+      requestAnimationFrame(read)
+    }
+    const onSelectionChange = () => {
+      if (!dragging) read()
+    }
+    const onScrollOrResize = () => {
+      if (picked()) read()
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setPicked(undefined)
+    }
+    document.addEventListener("pointerdown", onPointerDown, true)
+    document.addEventListener("pointerup", onPointerUp, true)
+    document.addEventListener("selectionchange", onSelectionChange)
+    document.addEventListener("scroll", onScrollOrResize, { capture: true, passive: true })
+    window.addEventListener("resize", onScrollOrResize)
+    document.addEventListener("keydown", onKeyDown)
+    onCleanup(() => {
+      document.removeEventListener("pointerdown", onPointerDown, true)
+      document.removeEventListener("pointerup", onPointerUp, true)
+      document.removeEventListener("selectionchange", onSelectionChange)
+      document.removeEventListener("scroll", onScrollOrResize, { capture: true })
+      window.removeEventListener("resize", onScrollOrResize)
+      document.removeEventListener("keydown", onKeyDown)
+    })
+  })
+
+  const position = () => {
+    const current = picked()
+    if (!current) return undefined
+    const w = size().width
+    const h = size().height
+    const left = Math.min(Math.max(current.centerX - w / 2, GAP), window.innerWidth - w - GAP)
+    const above = current.top - h - GAP
+    const top = above >= GAP ? above : Math.min(current.bottom + GAP, window.innerHeight - h - GAP)
+    return { top, left, text: current.text }
+  }
+
+  return (
+    <Show when={position()}>
+      {(pos) => (
+        <Portal>
+          <div
+            ref={(el) => {
+              toolbarEl = el
+              const observer = new ResizeObserver(() => setSize({ width: el.offsetWidth, height: el.offsetHeight }))
+              observer.observe(el)
+              setSize({ width: el.offsetWidth, height: el.offsetHeight })
+              onCleanup(() => {
+                observer.disconnect()
+                toolbarEl = undefined
+              })
+            }}
+            data-component="timeline-quote"
+            data-floating-overlay=""
+            data-prevent-autofocus=""
+            role="toolbar"
+            aria-label={ctx.t("quote.label")}
+            class="sidechat-quote-toolbar"
+            style={{
+              top: `${pos().top}px`,
+              left: `${pos().left}px`,
+              visibility: size().height === 0 ? "hidden" : undefined,
+            }}
+            onMouseDown={(event) => event.preventDefault()}
+          >
+            <ctx.ui.Button
+              size="small"
+              variant="ghost"
+              icon="outline-quote"
+              onClick={(event) => {
+                const text = pos().text
+                window.getSelection()?.removeAllRanges()
+                setPicked(undefined)
+                props.onQuote(text, !event.altKey)
+              }}
+            >
+              {ctx.t("quote.label")}
+            </ctx.ui.Button>
+          </div>
+        </Portal>
+      )}
+    </Show>
+  )
+}
+
 /** A composer's quote cards. Click one to comment on it; the × removes it. */
 function QuoteCards(props: { readonly model: Model; readonly composer: string; readonly onDone?: () => void }) {
   const ctx = usePlugin()
@@ -270,11 +419,115 @@ function QuoteCards(props: { readonly model: Model; readonly composer: string; r
   )
 }
 
-// The app styles these data attributes in every theme, so a bubble here looks like one in the main chat.
-function UserBubble(props: { readonly message: { text: string; metadata?: Record<string, unknown> }; readonly pending?: boolean }) {
-  const shown = () => shownOf(props.message)
+function formatElapsed(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 1000))
+  if (total < 1) return ""
+  const minutes = Math.floor(total / 60)
+  const seconds = total % 60
+  return minutes > 0 ? `${minutes}m ${seconds}s` : `${seconds}s`
+}
+
+const TOOL_ICONS: Record<string, IconName> = {
+  read: "file-document",
+  edit: "edit",
+  write: "edit",
+  patch: "edit",
+  shell: "terminal",
+  glob: "magnifying-glass",
+  grep: "magnifying-glass",
+  list: "magnifying-glass",
+  webfetch: "globe",
+  websearch: "globe",
+  subagent: "branch",
+  todowrite: "checklist",
+  question: "bubble-5",
+}
+
+function toolIcon(name: string): IconName {
+  return TOOL_ICONS[name] ?? "code"
+}
+
+/** OpenCode Desktop's native 5x5 dot-matrix Soft Radar AI spinner (`[data-slot="spinner-dots"]`). */
+function AiSpinner() {
+  return <span data-component="spinner" data-slot="spinner-dots" class="sidechat-ai-spinner" aria-hidden="true" />
+}
+
+/** Uses OpenCode Desktop's exact `text-shimmer` DOM structure so the host stylesheet's sweep beam animates cleanly. */
+function TextShimmer(props: { readonly text: string; readonly active: boolean }) {
   return (
-    <div class="sidechat-user" data-component="user-message" data-pending={props.pending ? "" : undefined}>
+    <span
+      data-component="text-shimmer"
+      data-active={props.active ? "true" : "false"}
+      aria-label={props.text}
+      style={{ "--text-shimmer-swap": "220ms", "--text-shimmer-index": "0" }}
+    >
+      <span data-slot="text-shimmer-char">
+        <span data-slot="text-shimmer-char-base" aria-hidden="true">
+          {props.text}
+        </span>
+        <span data-slot="text-shimmer-char-shimmer" data-run={props.active ? "true" : "false"} aria-hidden="true">
+          {props.text}
+          <span data-slot="text-shimmer-sweep">
+            <span data-slot="text-shimmer-sweep-text">{props.text}</span>
+          </span>
+        </span>
+      </span>
+    </span>
+  )
+}
+
+function CopyButton(props: { readonly text: string }) {
+  const ctx = usePlugin()
+  const [copied, setCopied] = createSignal(false)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  onCleanup(() => {
+    if (timer) clearTimeout(timer)
+  })
+  const copy = () => {
+    if (!props.text) return
+    void navigator.clipboard
+      ?.writeText(props.text)
+      .then(() => {
+        setCopied(true)
+        if (timer) clearTimeout(timer)
+        timer = setTimeout(() => setCopied(false), 1500)
+      })
+      .catch(() => undefined)
+  }
+  const label = () => (copied() ? ctx.t("message.copied") : ctx.t("message.copy"))
+  return (
+    <ctx.ui.Tooltip value={label()}>
+      <ctx.ui.IconButton
+        icon={copied() ? "check" : "outline-copy"}
+        label={label()}
+        size="small"
+        onClick={copy}
+      />
+    </ctx.ui.Tooltip>
+  )
+}
+
+// The app styles these data attributes in every theme, so a bubble here looks like one in the main chat.
+function UserBubble(props: {
+  readonly message: { text: string; metadata?: Record<string, unknown> }
+  readonly pending?: boolean
+  readonly runTop?: boolean
+  readonly runBottom?: boolean
+}) {
+  const ctx = usePlugin()
+  const shown = () => shownOf(props.message)
+  const copyText = () => shown().text.trim() || props.message.text.trim()
+  return (
+    <div
+      class="sidechat-user sidechat-enter"
+      data-component="user-message"
+      data-pending={props.pending ? "" : undefined}
+      data-run-bottom={props.runBottom ? "" : undefined}
+      style={{
+        "--user-run-top": props.runTop ? "1" : "0",
+        "--user-run-bottom": props.runBottom ? "1" : "0",
+      }}
+    >
       <Show
         when={shown().text.trim()}
         fallback={
@@ -292,6 +545,14 @@ function UserBubble(props: { readonly message: { text: string; metadata?: Record
               </div>
             </Show>
           </div>
+          <div data-slot="user-message-copy-wrapper" class="sidechat-msg-actions">
+            <Show when={props.pending}>
+              <span class="sidechat-pending-label">{ctx.t("message.pending")}</span>
+            </Show>
+            <Show when={copyText()}>
+              <CopyButton text={copyText()} />
+            </Show>
+          </div>
         </div>
       </Show>
     </div>
@@ -299,11 +560,14 @@ function UserBubble(props: { readonly message: { text: string; metadata?: Record
 }
 
 function Row(props: {
-  readonly icon: "mcp" | "code" | "warning" | "bubble-5"
+  readonly icon: IconName
   readonly title: string
   readonly subtitle?: string
+  readonly meta?: string
   readonly running?: boolean
   readonly failed?: boolean
+  readonly reasoning?: boolean
+  readonly livePreview?: boolean
   readonly detail?: () => string
   readonly markdown?: boolean
   /** Shown when the row is open, instead of `detail`. */
@@ -311,45 +575,126 @@ function Row(props: {
   readonly defaultOpen?: boolean
 }) {
   const ctx = usePlugin()
-  const [open, setOpen] = createSignal(props.defaultOpen ?? false)
+  const [manualOpen, setManualOpen] = createSignal<boolean | undefined>(props.defaultOpen ? true : undefined)
+  const open = () => {
+    const manual = manualOpen()
+    if (manual !== undefined) return manual
+    return Boolean(props.livePreview && props.running)
+  }
+  const [mounted, setMounted] = createSignal(Boolean(props.defaultOpen || (props.livePreview && props.running)))
   const body = () => props.detail?.().trim() ?? ""
   const content = children(() => props.children)
   const openable = () => !!content() || !!body()
+
+  let liveBox: HTMLDivElement | undefined
+
+  createEffect(() => {
+    if (open() && !mounted()) setMounted(true)
+  })
+
+  // Keep live streaming thoughts scrolled to the latest line.
+  createEffect(() => {
+    body()
+    if (props.livePreview && props.running && open() && liveBox) {
+      liveBox.scrollTop = liveBox.scrollHeight
+    }
+  })
+
+  const toggle = () => {
+    if (!openable()) return
+    const next = !open()
+    if (next && !mounted()) {
+      setMounted(true)
+      requestAnimationFrame(() => setManualOpen(true))
+    } else {
+      setManualOpen(next)
+    }
+  }
+
   return (
-    <div class="sidechat-row" data-failed={props.failed ? "" : undefined}>
-      <button
-        type="button"
-        data-component="tool-trigger"
-        data-clickable={openable() ? "true" : "false"}
-        aria-expanded={open()}
-        disabled={!openable()}
-        onClick={() => setOpen(!open())}
-      >
-        <div data-slot="basic-tool-tool-trigger-content">
-          <span data-slot="basic-tool-tool-indicator">
-            <Show when={props.running} fallback={<ctx.ui.Icon name={props.icon} size="small" />}>
-              <ctx.ui.Loader size="small" />
-            </Show>
-          </span>
-          <div data-slot="basic-tool-tool-info">
-            <div data-slot="basic-tool-tool-info-structured">
-              <div data-slot="basic-tool-tool-info-main">
-                <span data-slot="basic-tool-tool-title">{props.title}</span>
-                <Show when={props.subtitle}>
-                  <span data-slot="basic-tool-tool-subtitle">{props.subtitle}</span>
-                </Show>
+    <div
+      class="sidechat-row tool-collapsible"
+      data-component="collapsible"
+      data-compact=""
+      data-open={open() ? "" : undefined}
+      data-running={props.running ? "" : undefined}
+      data-failed={props.failed ? "" : undefined}
+      data-reasoning={props.reasoning ? "" : undefined}
+      data-live={props.livePreview && props.running ? "" : undefined}
+    >
+      <div data-slot="collapsible-trigger">
+        <button
+          type="button"
+          data-component="tool-trigger"
+          data-clickable={openable() ? "true" : "false"}
+          aria-expanded={open()}
+          disabled={!openable()}
+          onClick={toggle}
+        >
+          <div data-slot="basic-tool-tool-trigger-content">
+            <span data-slot="basic-tool-tool-indicator">
+              <Show when={props.running} fallback={<ctx.ui.Icon name={props.icon} size="small" />}>
+                <AiSpinner />
+              </Show>
+            </span>
+            <div data-slot="basic-tool-tool-info">
+              <div data-slot="basic-tool-tool-info-structured">
+                <div data-slot="basic-tool-tool-info-main">
+                  <span data-slot="basic-tool-tool-title">
+                    <TextShimmer text={props.title} active={!!props.running} />
+                  </span>
+                  <Show when={props.subtitle}>
+                    <span data-slot="basic-tool-tool-subtitle">{props.subtitle}</span>
+                  </Show>
+                  <Show when={props.meta}>
+                    <span class="sidechat-row-meta">{props.meta}</span>
+                  </Show>
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      </button>
-      <Show when={open() && content()}>{content()}</Show>
-      <Show when={open() && !content() && body()}>
-        <Show when={props.markdown} fallback={<pre class="sidechat-output">{clip(body())}</pre>}>
-          <div class="sidechat-reasoning">
-            <ctx.ui.Markdown text={body()} />
+          <Show when={openable()}>
+            <span data-slot="collapsible-arrow" class="sidechat-row-arrow" aria-hidden="true">
+              <ctx.ui.Icon name="outline-chevron-down" size="small" />
+            </span>
+          </Show>
+        </button>
+      </div>
+      <Show when={mounted() && openable()}>
+        <div
+          class="sidechat-collapse"
+          data-slot="collapsible-content"
+          data-open={open() ? "" : undefined}
+          data-expanded={open() ? "" : undefined}
+          aria-hidden={!open()}
+        >
+          <div class="sidechat-collapse-inner">
+            <Show
+              when={content()}
+              fallback={
+                <Show
+                  when={props.markdown}
+                  fallback={
+                    <div class="sidechat-rail" data-component="tool-output" data-scrollable="">
+                      <pre class="sidechat-output">{clip(body())}</pre>
+                    </div>
+                  }
+                >
+                  <div
+                    ref={liveBox}
+                    class="sidechat-rail sidechat-reasoning"
+                    data-component={props.reasoning ? "reasoning-part" : undefined}
+                    data-streaming={props.livePreview && props.running ? "" : undefined}
+                  >
+                    <ctx.ui.Markdown text={body()} />
+                  </div>
+                </Show>
+              }
+            >
+              {content()}
+            </Show>
           </div>
-        </Show>
+        </div>
       </Show>
     </div>
   )
@@ -383,7 +728,7 @@ function QuestionTool(props: { readonly part: SessionMessageAssistantTool }) {
           subtitle={items().length ? ctx.t("questions.answered", { count: items().length }) : undefined}
           defaultOpen
         >
-          <div class="sidechat-question-answers" data-component="question-answers">
+          <div class="sidechat-rail sidechat-question-answers" data-component="question-answers">
             <For each={items()}>
               {(item) => (
                 <div data-slot="question-answer-item">
@@ -401,6 +746,7 @@ function QuestionTool(props: { readonly part: SessionMessageAssistantTool }) {
 
 function Tool(props: { readonly part: SessionMessageAssistantTool }) {
   const summary = () => toolSummary(props.part.name, props.part.state.input)
+  const failed = () => props.part.state.status === "error"
   const detail = () => {
     const state = props.part.state
     if (state.status === "error") return state.error.message
@@ -409,11 +755,11 @@ function Tool(props: { readonly part: SessionMessageAssistantTool }) {
   }
   return (
     <Row
-      icon="code"
+      icon={failed() ? "warning" : toolIcon(props.part.name)}
       title={summary().title}
       subtitle={summary().subtitle}
       running={props.part.state.status === "running" || props.part.state.status === "streaming"}
-      failed={props.part.state.status === "error"}
+      failed={failed()}
       detail={detail}
     />
   )
@@ -421,33 +767,83 @@ function Tool(props: { readonly part: SessionMessageAssistantTool }) {
 
 function Reasoning(props: { readonly part: SessionMessageAssistantReasoning; readonly streaming: boolean }) {
   const ctx = usePlugin()
+  const [now, setNow] = createSignal(Date.now())
+  const [localStart, setLocalStart] = createSignal<number | undefined>(props.streaming ? Date.now() : undefined)
+  const [localEnd, setLocalEnd] = createSignal<number | undefined>(undefined)
+
+  createEffect(() => {
+    if (props.streaming) {
+      if (localStart() === undefined) setLocalStart(Date.now())
+      setLocalEnd(undefined)
+      setNow(Date.now())
+      const timer = setInterval(() => setNow(Date.now()), 1000)
+      onCleanup(() => clearInterval(timer))
+    } else if (localStart() !== undefined && localEnd() === undefined) {
+      setLocalEnd(Date.now())
+    }
+  })
+
+  const elapsed = createMemo(() => {
+    const start = props.part.time?.created ?? localStart()
+    if (start === undefined) return ""
+    const end = props.streaming ? now() : (props.part.time?.completed ?? localEnd())
+    if (end === undefined) return ""
+    return formatElapsed(end - start)
+  })
+
   return (
     <Row
-      icon="mcp"
+      icon="outline-brain"
       title={props.streaming ? ctx.t("thinking") : ctx.t("thought")}
+      meta={elapsed() || undefined}
       running={props.streaming}
+      reasoning
+      livePreview
       detail={() => props.part.text}
       markdown
     />
   )
 }
 
-function Assistant(props: { readonly message: SessionMessageAssistant }) {
+function Assistant(props: {
+  readonly message: SessionMessageAssistant
+  readonly onToMain?: (text: string) => void
+}) {
   const ctx = usePlugin()
   const streaming = () => props.message.time.completed === undefined
   return (
-    <div class="sidechat-assistant">
+    <div class="sidechat-assistant sidechat-enter" data-component="assistant-message">
       <For each={props.message.content}>
         {(part, i) => (
           <Switch>
             <Match when={part.type === "text" && part.text.trim() ? part : undefined}>
-              {(text) => (
-                <div data-component="text-part">
-                  <div data-slot="text-part-body">
-                    <ctx.ui.Markdown text={text().text} />
+              {(text) => {
+                const isLastStreaming = () => streaming() && i() === props.message.content.length - 1
+                return (
+                  <div class="sidechat-text-part" data-component="text-part" data-streaming={isLastStreaming() ? "" : undefined}>
+                    <div data-slot="text-part-body">
+                      <ctx.ui.Markdown text={text().text} />
+                    </div>
+                    <Show when={!isLastStreaming()}>
+                      <div data-slot="text-part-copy-wrapper" class="sidechat-msg-actions">
+                        <CopyButton text={text().text.trim()} />
+                        <Show when={props.onToMain}>
+                          {(sendToMain) => (
+                            <ctx.ui.Tooltip value={ctx.t("message.toMain")}>
+                              <ctx.ui.IconButton
+                                icon="arrow-left"
+                                label={ctx.t("message.toMain")}
+                                size="small"
+                                onClick={() => sendToMain()(text().text.trim())}
+                              />
+                            </ctx.ui.Tooltip>
+                          )}
+                        </Show>
+                      </div>
+                    </Show>
                   </div>
-                </div>
-              )}
+                )
+              }}
             </Match>
             <Match when={part.type === "reasoning" && part.text.trim() ? part : undefined}>
               {(reasoning) => (
@@ -465,26 +861,44 @@ function Assistant(props: { readonly message: SessionMessageAssistant }) {
         )}
       </For>
       <Show when={props.message.error}>
-        {(error) => <div class="sidechat-error">{error().message}</div>}
+        {(error) => (
+          <div class="sidechat-error" role="alert">
+            <ctx.ui.Icon name="warning" size="small" />
+            <span>{error().message}</span>
+          </div>
+        )}
       </Show>
     </div>
   )
 }
 
-function Message(props: { readonly message: SessionMessageInfo; readonly pending: boolean }) {
+function Message(props: {
+  readonly message: SessionMessageInfo
+  readonly pending: boolean
+  readonly runTop?: boolean
+  readonly runBottom?: boolean
+  readonly onToMain?: (text: string) => void
+}) {
   const ctx = usePlugin()
   return (
     <Switch>
       <Match when={props.message.type === "user" && props.message}>
-        {(user) => <UserBubble message={user()} pending={props.pending} />}
+        {(user) => (
+          <UserBubble
+            message={user()}
+            pending={props.pending}
+            runTop={props.runTop}
+            runBottom={props.runBottom}
+          />
+        )}
       </Match>
       <Match when={props.message.type === "assistant" && props.message}>
-        {(assistant) => <Assistant message={assistant()} />}
+        {(assistant) => <Assistant message={assistant()} onToMain={props.onToMain} />}
       </Match>
       <Match when={props.message.type === "shell" && props.message}>
         {(shell) => (
           <Row
-            icon="code"
+            icon="terminal"
             title={ctx.t("shell")}
             subtitle={shell().command}
             running={shell().status === "running"}
@@ -524,6 +938,24 @@ export function ChatView(props: { readonly model: Model; readonly session: Mount
   const permissions = () => (sessionID() && data().session.permission.list(sessionID())) || []
   const forms = () => (sessionID() && data().session.form.list(sessionID())) || []
   const asking = () => forms().some((form) => questionsOf(form))
+  const tailActive = () => {
+    const last = messages().at(-1)
+    if (!last || last.type !== "assistant" || last.time.completed !== undefined) return false
+    const part = last.content.at(-1)
+    if (!part) return false
+    if (part.type === "reasoning" && part.text.trim()) return true
+    if (part.type === "tool" && (part.state.status === "running" || part.state.status === "streaming")) return true
+    return false
+  }
+  const statusLabel = () => {
+    if (permissions().length > 0) return ctx.t("status.approval")
+    if (forms().length > 0) return ctx.t("status.answer")
+    if (messages().some((item) => item.type === "shell" && item.status === "running")) return ctx.t("status.shell")
+    if (!running()) return ""
+    if (waiting()) return ctx.t("thinking")
+    if (tailActive()) return ""
+    return ctx.t("status.working")
+  }
 
   createKeyed(sessionID, (id) => {
     // The side chat's own info tells `send` which model it is on.
@@ -539,9 +971,23 @@ export function ChatView(props: { readonly model: Model; readonly session: Mount
   let content: HTMLDivElement | undefined
   let input: HTMLTextAreaElement | undefined
   // Follows new output only while the reader is at the bottom.
-  let pinned = true
+  const [pinned, setPinned] = createSignal(true)
+  const [showJump, setShowJump] = createSignal(false)
+  const syncScrollState = () => {
+    if (!scroller) return
+    const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight
+    const nearBottom = dist < 24
+    setPinned(nearBottom)
+    setShowJump(!nearBottom && scroller.scrollHeight > scroller.clientHeight + 48)
+  }
   const toBottom = () => {
-    if (pinned && scroller) scroller.scrollTop = scroller.scrollHeight
+    if (pinned() && scroller) scroller.scrollTop = scroller.scrollHeight
+    else syncScrollState()
+  }
+  const jumpToLatest = () => {
+    setPinned(true)
+    setShowJump(false)
+    scroller?.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" })
   }
 
   // Like the main chat, the side chat opens on its latest messages and loads older ones as you scroll up.
@@ -552,7 +998,7 @@ export function ChatView(props: { readonly model: Model; readonly session: Mount
         if (scroller) fromBottom = scroller.scrollHeight - scroller.scrollTop
       })
       ?.then(() => {
-        if (scroller && fromBottom !== undefined && !pinned) scroller.scrollTop = scroller.scrollHeight - fromBottom
+        if (scroller && fromBottom !== undefined && !pinned()) scroller.scrollTop = scroller.scrollHeight - fromBottom
       })
   }
   // A page too short to scroll can't be scrolled up, so it loads the next one itself.
@@ -562,7 +1008,8 @@ export function ChatView(props: { readonly model: Model; readonly session: Mount
   })
 
   const send = () => {
-    pinned = true
+    setPinned(true)
+    setShowJump(false)
     model.send(props.session, transcript, sessionID())
   }
   const sendable = () => !!model.draft(sessionID()).trim() || model.quotes(sessionID()).length > 0
@@ -573,8 +1020,8 @@ export function ChatView(props: { readonly model: Model; readonly session: Mount
     input.setSelectionRange(input.value.length, input.value.length)
   }
 
-  // As in the main chat, a quote opens its comment box at once; closing the box returns focus to the composer.
-  const quoteHere = (text: string) => model.addQuote(sessionID(), text, "side", true)
+  // As in the main chat, a quote opens its comment box at once; Alt+click quotes without opening the comment box.
+  const quoteHere = (text: string, comment = true) => model.addQuote(sessionID(), text, "side", comment)
 
   // A "Quote" on text selected in this side chat lands in this side chat's composer, not the main chat's.
   const onQuote = (event: Event) => {
@@ -611,13 +1058,6 @@ export function ChatView(props: { readonly model: Model; readonly session: Mount
     return text
   }
 
-  const quoteSelection = () => {
-    const text = selection()
-    if (!text) return
-    window.getSelection()?.removeAllRanges()
-    quoteHere(text)
-  }
-
   const selectionToMain = () => {
     const text = selection()
     if (text) model.toMain(props.session, sessionID(), text)
@@ -625,23 +1065,67 @@ export function ChatView(props: { readonly model: Model; readonly session: Mount
 
   return (
     <div class="sidechat" ref={root}>
-      <div class="sidechat-scroll" ref={scroller} onScroll={(event) => {
-        const el = event.currentTarget
-        pinned = el.scrollHeight - el.scrollTop - el.clientHeight < 24
-        if (el.scrollTop < OLDER_AT) loadOlder()
-      }}>
-        <div class="sidechat-log" ref={content}>
-          <Show when={messages().length === 0}>
-            <p class="sidechat-hint">{ctx.t("empty.chat")}</p>
-          </Show>
-          <For each={messages()}>{(message) => <Message message={message} pending={pending().has(message.id)} />}</For>
-          <Show when={waiting()}>
-            <div class="sidechat-waiting">
-              <ctx.ui.Loader size="small" />
-              <span>{ctx.t("thinking")}</span>
-            </div>
-          </Show>
+      <div class="sidechat-stage">
+        <div
+          class="sidechat-scroll"
+          ref={scroller}
+          onScroll={(event) => {
+            syncScrollState()
+            if (event.currentTarget.scrollTop < OLDER_AT) loadOlder()
+          }}
+        >
+          <div class="sidechat-log" ref={content} data-timeline="next">
+            <Show when={messages().length === 0}>
+              <div class="sidechat-hint sidechat-empty">
+                <span class="sidechat-empty-icon" aria-hidden="true">
+                  <ctx.ui.Icon name="speech-bubble" size="normal" />
+                </span>
+                <p>{ctx.t("empty.chat")}</p>
+              </div>
+            </Show>
+            <For each={messages()}>
+              {(message, index) => (
+                <Message
+                  message={message}
+                  pending={pending().has(message.id)}
+                  runTop={message.type === "user" && messages()[index() - 1]?.type === "user"}
+                  runBottom={message.type === "user" && messages()[index() + 1]?.type === "user"}
+                  onToMain={(text) => model.toMain(props.session, sessionID(), text)}
+                />
+              )}
+            </For>
+            <Show when={statusLabel()}>
+              {(label) => (
+                <div
+                  class="sidechat-status sidechat-enter"
+                  data-timeline="next"
+                  data-component="timeline-status-lane"
+                  role="status"
+                >
+                  <AiSpinner />
+                  <span data-slot="timeline-status-label">
+                    <TextShimmer text={label()} active />
+                  </span>
+                </div>
+              )}
+            </Show>
+          </div>
         </div>
+        <button
+          type="button"
+          class="sidechat-jump"
+          data-visible={showJump() ? "true" : "false"}
+          aria-label={ctx.t("scroll.latest")}
+          tabIndex={showJump() ? 0 : -1}
+          onClick={jumpToLatest}
+        >
+          <ctx.ui.Icon name="arrow-down-to-line" size="small" />
+        </button>
+        <SelectionQuoteToolbar
+          container={() => content}
+          scroller={() => scroller}
+          onQuote={(text, comment) => quoteHere(text, comment)}
+        />
       </div>
 
       <div class="sidechat-dock">
@@ -699,9 +1183,6 @@ export function ChatView(props: { readonly model: Model; readonly session: Mount
             // Keeps a transcript selection alive while a toolbar button takes the press.
             if (event.target instanceof Element && event.target.closest("button")) event.preventDefault()
           }}>
-            <ctx.ui.Tooltip value={ctx.t("quote.action")}>
-              <ctx.ui.IconButton icon="outline-quote" label={ctx.t("quote.action")} size="small" onClick={quoteSelection} />
-            </ctx.ui.Tooltip>
             <ctx.ui.Menu
               label={ctx.t("menu")}
               placement="top-start"
@@ -733,23 +1214,31 @@ export function ChatView(props: { readonly model: Model; readonly session: Mount
             <Show
               when={running() && !sendable()}
               fallback={
-                <ctx.ui.IconButton
-                  icon="arrow-up"
-                  label={ctx.t("composer.send")}
-                  variant="neutral"
-                  size="small"
+                <button
+                  type="button"
+                  data-component="icon-button-v2"
+                  data-variant="submit"
+                  data-size="large"
+                  aria-label={ctx.t("composer.send")}
+                  title={ctx.t("composer.send")}
                   disabled={!sendable()}
                   onClick={send}
-                />
+                >
+                  <ctx.ui.Icon name="arrow-up" size="normal" />
+                </button>
               }
             >
-              <ctx.ui.IconButton
-                icon="stop"
-                label={ctx.t("composer.stop")}
-                variant="neutral"
-                size="small"
+              <button
+                type="button"
+                data-component="icon-button-v2"
+                data-variant="submit"
+                data-size="large"
+                aria-label={ctx.t("composer.stop")}
+                title={ctx.t("composer.stop")}
                 onClick={() => model.stop(props.session, sessionID())}
-              />
+              >
+                <ctx.ui.Icon name="stop" size="normal" />
+              </button>
             </Show>
           </div>
         </div>
@@ -780,9 +1269,16 @@ export function DraftView(props: { readonly model: Model; readonly session: Moun
 
   return (
     <div class="sidechat">
-      <div class="sidechat-scroll">
-        <div class="sidechat-log">
-          <p class="sidechat-hint">{ctx.t("empty.chat")}</p>
+      <div class="sidechat-stage">
+        <div class="sidechat-scroll">
+          <div class="sidechat-log">
+            <div class="sidechat-hint sidechat-empty">
+              <span class="sidechat-empty-icon" aria-hidden="true">
+                <ctx.ui.Icon name="speech-bubble" size="normal" />
+              </span>
+              <p>{ctx.t("empty.chat")}</p>
+            </div>
+          </div>
         </div>
       </div>
       <div class="sidechat-dock">
@@ -805,16 +1301,20 @@ export function DraftView(props: { readonly model: Model; readonly session: Moun
             <span class="sidechat-spacer" />
             <Show
               when={!busy()}
-              fallback={<ctx.ui.Loader size="small" />}
+              fallback={<AiSpinner />}
             >
-              <ctx.ui.IconButton
-                icon="arrow-up"
-                label={ctx.t("composer.send")}
-                variant="neutral"
-                size="small"
+              <button
+                type="button"
+                data-component="icon-button-v2"
+                data-variant="submit"
+                data-size="large"
+                aria-label={ctx.t("composer.send")}
+                title={ctx.t("composer.send")}
                 disabled={!sendable()}
                 onClick={send}
-              />
+              >
+                <ctx.ui.Icon name="arrow-up" size="normal" />
+              </button>
             </Show>
           </div>
         </div>
@@ -865,7 +1365,10 @@ export function ListView(props: { readonly model: Model; readonly session: Mount
                         when={data().session.status(chat.sessionID) === "running"}
                         fallback={when(chat.created)}
                       >
-                        {ctx.t("running")}
+                        <span class="sidechat-item-running">
+                          <AiSpinner />
+                          <span>{ctx.t("running")}</span>
+                        </span>
                       </Show>
                     </span>
                   </button>
