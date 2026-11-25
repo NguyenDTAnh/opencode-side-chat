@@ -2,8 +2,15 @@ import { createKeyed, type Context, type SessionRef } from "@opencode/plugin/gui
 import { onCleanup } from "solid-js"
 import { createStore, produce } from "solid-js/store"
 import type { Transcript } from "./live"
-import { SideChat, type Chat, type State } from "./rpc"
-import { lastAnswer, ownMessages, promptOf, titleFrom, type Quote } from "./transcript"
+import { SideChat, type Chat, type InspectedPath, type State } from "./rpc"
+import {
+  lastAnswer,
+  ownMessages,
+  promptOf,
+  titleFrom,
+  type ComposerAttachment,
+  type Quote,
+} from "./transcript"
 
 export const LIST = "list"
 /** The "New side chat" tab: a composer with no fork behind it yet. */
@@ -43,8 +50,188 @@ export function selectedText(within?: string): string {
 /** A quote waiting in a composer. `key` tells the cards apart; it never leaves the window. */
 export type Attached = Quote & { readonly key: string }
 
+/** An image, file, or folder waiting in a composer. `key` tells the items apart; it never leaves the window. */
+export type AttachedFile = ComposerAttachment & { readonly key: string }
+
 /** Where a quote was selected: this side chat, or the main chat. */
 export type QuoteFrom = "side" | "main"
+
+const MAX_INLINE_IMAGE_BYTES = 20 * 1024 * 1024
+const IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"])
+
+function getPathForFile(file: File): string {
+  try {
+    const api = (window as { electron?: { getPathForFile?: (target: File) => string } }).electron
+    const value = api?.getPathForFile?.(file)
+    return typeof value === "string" ? value.trim() : ""
+  } catch {
+    return ""
+  }
+}
+
+function fileNameOf(target: string): string {
+  const clean = target.replace(/[\\/]+$/, "")
+  return clean.split(/[\\/]/).filter(Boolean).at(-1) ?? target
+}
+
+function decodeFileUri(raw: string): string | undefined {
+  const line = raw.trim()
+  if (!line || line.startsWith("#")) return undefined
+  if (line.startsWith("file://")) {
+    try {
+      const url = new URL(line)
+      if (url.protocol !== "file:") return undefined
+      let pathname = decodeURIComponent(url.pathname)
+      if (/^\/[A-Za-z]:\//.test(pathname)) pathname = pathname.slice(1)
+      return pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname
+    } catch {
+      return undefined
+    }
+  }
+  if (line.startsWith("file:/") || line.startsWith("file:")) {
+    const rest = line.slice("file:".length)
+    if (!rest) return undefined
+    try {
+      return decodeURIComponent(rest).replace(/\/+$/, "") || "/"
+    } catch {
+      return rest.replace(/\/+$/, "") || "/"
+    }
+  }
+  return undefined
+}
+
+function parseFileUris(raw: string): string[] {
+  if (!raw) return []
+  const result: string[] = []
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed === "copy" || trimmed === "cut" || trimmed.startsWith("#")) continue
+    const decoded = decodeFileUri(trimmed)
+    if (decoded) result.push(decoded)
+  }
+  return result
+}
+
+function readDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => (typeof reader.result === "string" ? resolve(reader.result) : reject(new Error("Invalid image data")))
+    reader.onerror = () => reject(reader.error ?? new Error("Failed to read file"))
+    reader.readAsDataURL(file)
+  })
+}
+
+function extractTransfer(dt: DataTransfer, isDrop: boolean) {
+  const inlineFiles: Array<{ file: File; path?: string }> = []
+  const localPaths: string[] = []
+  const seenPaths = new Set<string>()
+  const folderHints = new Set<string>()
+  const probeFiles = new Map<string, File>()
+
+  const addPath = (target: string, isFolder = false) => {
+    if (!target) return
+    if (isFolder) folderHints.add(target)
+    if (seenPaths.has(target)) return
+    seenPaths.add(target)
+    localPaths.push(target)
+  }
+
+  const items = dt.items ? Array.from(dt.items) : []
+  let sawFileItem = false
+  for (const item of items) {
+    if (item.kind !== "file") continue
+    sawFileItem = true
+    const entry = (item as DataTransferItem & { webkitGetAsEntry?: () => { isDirectory?: boolean } | null }).webkitGetAsEntry?.()
+    const file = item.getAsFile()
+    if (!file) continue
+    const path = getPathForFile(file)
+    if (entry?.isDirectory) {
+      if (path) addPath(path, true)
+      continue
+    }
+    if (IMAGE_MIMES.has(file.type) && file.size > 0 && file.size <= MAX_INLINE_IMAGE_BYTES) {
+      inlineFiles.push({ file, path: path || undefined })
+      if (path) seenPaths.add(path)
+      continue
+    }
+    if (path) {
+      addPath(path)
+      probeFiles.set(path, file)
+    }
+  }
+
+  if (!sawFileItem && dt.files?.length) {
+    for (const file of Array.from(dt.files)) {
+      const path = getPathForFile(file)
+      if (IMAGE_MIMES.has(file.type) && file.size > 0 && file.size <= MAX_INLINE_IMAGE_BYTES) {
+        inlineFiles.push({ file, path: path || undefined })
+        if (path) seenPaths.add(path)
+        continue
+      }
+      if (path) {
+        addPath(path)
+        probeFiles.set(path, file)
+      }
+    }
+  }
+
+  for (const target of parseFileUris(dt.getData("x-special/gnome-copied-files"))) addPath(target)
+  for (const target of parseFileUris(dt.getData("text/uri-list"))) addPath(target)
+
+  const plain = dt.getData("text/plain")
+  if (plain) {
+    const lines = plain
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+    if (
+      lines.length > 0 &&
+      lines.every((line) => (isDrop ? line.startsWith("file:") : line.startsWith("file://")))
+    ) {
+      for (const line of lines) {
+        const decoded = decodeFileUri(line)
+        if (decoded) addPath(decoded)
+      }
+    }
+  }
+
+  return {
+    inlineFiles,
+    localPaths,
+    folderHints,
+    probeFiles,
+    handled: inlineFiles.length > 0 || localPaths.length > 0,
+  }
+}
+
+async function fallbackInspect(
+  paths: readonly string[],
+  folderHints: ReadonlySet<string>,
+  probeFiles: ReadonlyMap<string, File>,
+): Promise<InspectedPath[]> {
+  return Promise.all(
+    paths.map(async (target): Promise<InspectedPath> => {
+      const name = fileNameOf(target)
+      if (folderHints.has(target)) {
+        return { path: target, name, kind: "folder", mime: "application/x-directory" }
+      }
+      const file = probeFiles.get(target)
+      if (file && !file.type) {
+        const readable = await file
+          .slice(0, 1)
+          .arrayBuffer()
+          .then(() => true)
+          .catch(() => false)
+        if (!readable) return { path: target, name, kind: "folder", mime: "application/x-directory" }
+      }
+      const hasExt = /\.[a-z0-9]{1,10}$/i.test(name)
+      if (!file && !hasExt) {
+        return { path: target, name, kind: "folder", mime: "application/x-directory" }
+      }
+      return { path: target, name, kind: "file", mime: file?.type || "application/octet-stream" }
+    }),
+  )
+}
 
 /** Side chats by parent chat, the composer drafts, and every action on them. */
 export function createModel(ctx: Context) {
@@ -52,6 +239,8 @@ export function createModel(ctx: Context) {
   const [drafts, setDrafts] = createStore<Record<string, string>>({})
   // Quotes per composer, keyed like `drafts`: a side chat's ID, or `draftOf(parentID)` for a new one.
   const [quotes, setQuotes] = createStore<Record<string, readonly Attached[]>>({})
+  // Images, files, and folders per composer, keyed like `drafts`.
+  const [attachments, setAttachments] = createStore<Record<string, readonly AttachedFile[]>>({})
   // The quote whose comment box is open, per composer.
   const [editing, setEditing] = createStore<Record<string, string | undefined>>({})
   const loading = new Set<string>()
@@ -142,26 +331,31 @@ export function createModel(ctx: Context) {
     return session.server.client.session.switchModel({ sessionID, model: main }).catch(() => undefined)
   }
 
-  /** Sends the composer's text and quotes through the side chat's own transcript, so they show at once. */
+  /** Sends the composer's text, quotes, and attachments through the side chat's own transcript, so they show at once. */
   function send(session: SessionRef, transcript: Transcript, sessionID: string) {
     const text = drafts[sessionID] ?? ""
     const attached = quotes[sessionID] ?? []
-    if (!text.trim() && attached.length === 0) return
+    const files = attachments[sessionID] ?? []
+    if (!text.trim() && attached.length === 0 && files.length === 0) return
     const prompt = promptOf(
       text,
       attached.map(({ key: _, ...quote }) => quote),
+      files.map(({ key: _, ...item }) => item),
     )
     setDrafts(sessionID, "")
     setQuotes(sessionID, [])
+    setAttachments(sessionID, [])
     setEditing(sessionID, undefined)
-    transcript.prompt(prompt.text, prompt.metadata, follow(session, sessionID)).catch((error: unknown) => {
+    transcript.prompt(prompt.text, prompt.metadata, prompt.files, follow(session, sessionID)).catch((error: unknown) => {
       setDrafts(sessionID, (current) => current || text)
       setQuotes(sessionID, (current = []) => (current.length ? current : attached))
+      setAttachments(sessionID, (current = []) => (current.length ? current : files))
       fail(error)
     })
     if (!find(session.id, sessionID)?.title) {
+      const seed = text.trim() || attached[0]?.text || files[0]?.name || ""
       void rpc(session)
-        .rename({ parentID: session.id, sessionID, title: titleFrom(text.trim() || attached[0]?.text || "") })
+        .rename({ parentID: session.id, sessionID, title: titleFrom(seed) })
         .then(put, () => undefined)
     }
   }
@@ -215,8 +409,10 @@ export function createModel(ctx: Context) {
         const from = draftOf(session.id)
         setDrafts(info.id, drafts[from] ?? "")
         setQuotes(info.id, quotes[from] ?? [])
+        setAttachments(info.id, attachments[from] ?? [])
         setDrafts(from, "")
         setQuotes(from, [])
+        setAttachments(from, [])
         setEditing(from, undefined)
         ctx.layout.close(key(DRAFT), session)
       }
@@ -246,6 +442,11 @@ export function createModel(ctx: Context) {
       }),
     )
     setQuotes(
+      produce((all) => {
+        delete all[sessionID]
+      }),
+    )
+    setAttachments(
       produce((all) => {
         delete all[sessionID]
       }),
@@ -302,6 +503,77 @@ export function createModel(ctx: Context) {
     )
   }
 
+  function appendAttachments(composer: string, next: readonly ComposerAttachment[]) {
+    if (next.length === 0) return
+    setAttachments(composer, (current = []) => {
+      const existingPaths = new Set(current.map((item) => item.path).filter((value): value is string => !!value))
+      const added: AttachedFile[] = []
+      for (const item of next) {
+        if (item.path && existingPaths.has(item.path)) continue
+        if (item.path) existingPaths.add(item.path)
+        added.push({ ...item, key: crypto.randomUUID() })
+      }
+      return added.length ? [...current, ...added] : current
+    })
+  }
+
+  function removeAttachment(composer: string, key: string) {
+    setAttachments(composer, (current = []) => current.filter((item) => item.key !== key))
+  }
+
+  /** Accepts pasted or dropped images, files, and folders into a composer. Returns true when it consumed the transfer. */
+  function attachTransfer(session: SessionRef, composer: string, dt: DataTransfer | null, isDrop = false): boolean {
+    if (!dt) return false
+    const extracted = extractTransfer(dt, isDrop)
+    if (!extracted.handled) return false
+
+    void (async () => {
+      const resolved: ComposerAttachment[] = []
+      for (const { file, path } of extracted.inlineFiles) {
+        const dataUrl = await readDataUrl(file).catch(() => undefined)
+        if (!dataUrl) continue
+        const fallbackName = `pasted-image-${Date.now()}.${file.type.split("/")[1]?.replace("jpeg", "jpg") || "png"}`
+        resolved.push({
+          kind: "image",
+          name: file.name || (path ? fileNameOf(path) : fallbackName),
+          mime: file.type,
+          dataUrl,
+          ...(path ? { path } : {}),
+        })
+      }
+
+      if (extracted.localPaths.length > 0) {
+        const inspected = await rpc(session)
+          .inspect({ paths: extracted.localPaths })
+          .then((result) => (result as { items: InspectedPath[] }).items)
+          .catch(() => fallbackInspect(extracted.localPaths, extracted.folderHints, extracted.probeFiles))
+
+        for (const item of inspected) {
+          if (item.kind === "image" && item.dataUrl) {
+            resolved.push({
+              kind: "image",
+              name: item.name,
+              mime: item.mime,
+              dataUrl: item.dataUrl,
+              path: item.path,
+            })
+          } else {
+            resolved.push({
+              kind: item.kind === "folder" ? "folder" : "file",
+              name: item.name,
+              mime: item.mime,
+              path: item.path,
+            })
+          }
+        }
+      }
+
+      appendAttachments(composer, resolved)
+    })().catch(fail)
+
+    return true
+  }
+
   function answerToMain(session: SessionRef, transcript: Transcript, sessionID: string) {
     const chat = find(session.id, sessionID)
     if (!chat) return
@@ -330,6 +602,9 @@ export function createModel(ctx: Context) {
     quotes: (composer: string) => quotes[composer] ?? [],
     addQuote,
     removeQuote,
+    attachments: (composer: string) => attachments[composer] ?? [],
+    removeAttachment,
+    attachTransfer,
     /** The quote whose comment box is open in a composer. */
     editing: (composer: string) => editing[composer],
     /** Opens the comment box of one quote, or closes it with no key. */

@@ -76,8 +76,19 @@ export function createTranscript(server: ServerRef, sessionID: string, forked: (
       return loading
     },
     /** Shows the question at once; it goes to the server after `gate` settles. */
-    prompt: (text: string, metadata: object | undefined, gate?: Promise<unknown>) =>
-      store().session.prompt({ sessionID, text, metadata: metadata as SessionPromptInput["metadata"], gate }),
+    prompt: (
+      text: string,
+      metadata: object | undefined,
+      files?: SessionPromptInput["files"],
+      gate?: Promise<unknown>,
+    ) =>
+      store().session.prompt({
+        sessionID,
+        text,
+        ...(files?.length ? { files } : {}),
+        metadata: metadata as SessionPromptInput["metadata"],
+        gate,
+      }),
   }
 }
 

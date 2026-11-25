@@ -1,7 +1,35 @@
+import { readFile, stat } from "node:fs/promises"
+import { basename, extname } from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { createRegistry } from "./registry"
-import { SideChat, type State } from "./rpc"
+import { SideChat, type InspectedPath, type State } from "./rpc"
 import { ownMessages, PRIMER, primer, toMarkdown, UNUSED_AFTER, unused } from "./transcript"
+
+const MAX_INLINE_IMAGE_BYTES = 20 * 1024 * 1024
+const IMAGE_MIMES: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+}
+
+async function inspectPath(target: string): Promise<InspectedPath | undefined> {
+  const info = await stat(target).catch(() => undefined)
+  if (!info) return undefined
+  const name = basename(target) || target
+  if (info.isDirectory()) {
+    return { path: target, name, kind: "folder", mime: "application/x-directory" }
+  }
+  const mime = IMAGE_MIMES[extname(target).toLowerCase()]
+  if (mime && info.isFile() && info.size > 0 && info.size <= MAX_INLINE_IMAGE_BYTES) {
+    const bytes = await readFile(target).catch(() => undefined)
+    if (bytes) {
+      return { path: target, name, kind: "image", mime, dataUrl: `data:${mime};base64,${bytes.toString("base64")}` }
+    }
+  }
+  return { path: target, name, kind: "file", mime: mime ?? "application/octet-stream" }
+}
 
 export default Plugin.define({
   id: "sidechat",
@@ -65,6 +93,12 @@ export default Plugin.define({
         const { parentID, sessionID } = input as { parentID: string; sessionID: string }
         await ctx.session.remove({ sessionID }).catch(() => undefined)
         return publish(await state(parentID, await registry.remove(parentID, sessionID)))
+      },
+
+      inspect: async (input) => {
+        const { paths } = input as { paths: string[] }
+        const found = await Promise.all(paths.slice(0, 24).map(inspectPath))
+        return { items: found.filter((item): item is InspectedPath => !!item) }
       },
     })
     emit = (next) => void rpc.events.emit("updated", { ...next, chats: [...next.chats] }).catch(() => undefined)

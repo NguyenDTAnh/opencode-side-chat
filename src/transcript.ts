@@ -66,19 +66,59 @@ export function formatQuote(input: Quote): string {
   return input.comment ? `${quoted}\n\nThe user made the following comment regarding this quote: ${input.comment}` : quoted
 }
 
+/** A file or folder path attached to a prompt, matching OpenCode Desktop's `metadata.attachments` shape. */
+export interface PathReference {
+  readonly name: string
+  readonly mime: string
+  readonly path: string
+}
+
+/** An image, file, or folder attached in a side chat composer. */
+export type ComposerAttachment =
+  | {
+      readonly kind: "image"
+      readonly name: string
+      readonly mime: string
+      readonly dataUrl: string
+      readonly path?: string
+    }
+  | {
+      readonly kind: "file" | "folder"
+      readonly name: string
+      readonly mime: string
+      readonly path: string
+    }
+
 /**
- * A prompt from typed text and quotes. The model reads the text and every quote; the timeline shows the typed text
- * and draws each quote as a card, as the main chat does.
+ * A prompt from typed text, quotes, and attachments. Inline images go in `files` as data URLs; file and folder paths
+ * are passed to the model in text while `metadata.displayText` and `metadata.attachments` keep the timeline clean.
  */
-export function promptOf(text: string, quotes: readonly Quote[]) {
+export function promptOf(text: string, quotes: readonly Quote[], attachments: readonly ComposerAttachment[] = []) {
   const typed = text.trim()
   const comments = quotes.map((item) => {
     const comment = item.comment?.trim()
     return { type: "quote" as const, text: item.text, ...(comment ? { comment } : {}), ...(item.source ? { source: item.source } : {}) }
   })
+  const files = attachments.flatMap((item) =>
+    item.kind === "image" ? [{ uri: item.dataUrl, name: item.path ?? item.name }] : [],
+  )
+  const references: PathReference[] = attachments.flatMap((item) =>
+    item.kind === "image" ? [] : [{ name: item.name, mime: item.mime, path: item.path }],
+  )
+  const pathLines = references.map((item) =>
+    item.mime === "application/x-directory" ? `Attached folder: \`${item.path}\`` : `Attached file: \`${item.path}\``,
+  )
+  const hasMetadata = comments.length > 0 || references.length > 0
   return {
-    text: [...(typed ? [typed] : []), ...comments.map(formatQuote)].join("\n"),
-    metadata: comments.length ? { displayText: typed, comments } : undefined,
+    text: [...(typed ? [typed] : []), ...pathLines, ...comments.map(formatQuote)].join("\n"),
+    ...(files.length ? { files } : {}),
+    metadata: hasMetadata
+      ? {
+          displayText: typed,
+          ...(comments.length ? { comments } : {}),
+          ...(references.length ? { attachments: references } : {}),
+        }
+      : undefined,
   }
 }
 
@@ -90,6 +130,17 @@ export function shownOf(message: { text: string; metadata?: Record<string, unkno
     item && typeof item === "object" && item.type === "quote" && typeof item.text === "string" ? [item as Quote] : [],
   )
   return { text: typeof meta?.displayText === "string" ? meta.displayText : message.text, quotes }
+}
+
+/** File and folder references stored in a user message's `metadata.attachments`. */
+export function attachmentsOf(message: { metadata?: Record<string, unknown> }): PathReference[] {
+  const raw = Array.isArray(message.metadata?.attachments) ? message.metadata.attachments : []
+  return raw.flatMap((item): PathReference[] => {
+    if (!item || typeof item !== "object") return []
+    const rec = item as Record<string, unknown>
+    if (typeof rec.path !== "string" || typeof rec.name !== "string") return []
+    return [{ name: rec.name, mime: typeof rec.mime === "string" ? rec.mime : "application/octet-stream", path: rec.path }]
+  })
 }
 
 const TITLES: Record<string, string> = {

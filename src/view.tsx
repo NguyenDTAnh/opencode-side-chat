@@ -1,5 +1,6 @@
 import { createKeyed, usePlugin, type IconName, type MountedSession } from "@opencode/plugin/gui"
 import type {
+  PromptFileAttachment,
   SessionMessageAssistant,
   SessionMessageAssistantReasoning,
   SessionMessageAssistantTool,
@@ -25,7 +26,16 @@ import { questionsOf, type Answer } from "./forms"
 import { createTranscript } from "./live"
 import { chatOf, draftOf, QUOTE_EVENT, selectedText, type Model } from "./model"
 import { QuestionDock } from "./question"
-import { answeredQuestions, dismissedQuestion, ownMessages, shownOf, toolSummary, type Quote } from "./transcript"
+import {
+  answeredQuestions,
+  attachmentsOf,
+  dismissedQuestion,
+  ownMessages,
+  shownOf,
+  toolSummary,
+  type PathReference,
+  type Quote,
+} from "./transcript"
 
 const OUTPUT_LIMIT = 6000
 // Scrolling within this many pixels of the top loads older messages.
@@ -353,6 +363,107 @@ function SelectionQuoteToolbar(props: {
   )
 }
 
+function typeLabelOf(item: { name: string; mime: string }, folderLabel: string, fileLabel: string): string {
+  if (item.mime === "application/x-directory") return folderLabel
+  const dot = item.name.lastIndexOf(".")
+  if (dot > 0 && dot < item.name.length - 1) return item.name.slice(dot + 1).toUpperCase()
+  return fileLabel
+}
+
+/** A file or folder card drawn with the main chat's `attachment-card` markup. */
+function PathCard(props: { readonly item: PathReference }) {
+  const ctx = usePlugin()
+  const isFolder = () => props.item.mime === "application/x-directory"
+  return (
+    <div data-component="attachment-card" data-surface="base" title={props.item.path}>
+      <span data-slot="attachment-card-title">{props.item.name}</span>
+      <span data-slot="attachment-card-subtitle">
+        <span data-slot="attachment-card-icon">
+          <ctx.ui.Icon name={isFolder() ? "folder" : "file-document"} size="small" />
+        </span>
+        <span data-slot="attachment-card-label">
+          {typeLabelOf(props.item, ctx.t("attachment.folder"), ctx.t("attachment.file"))}
+        </span>
+      </span>
+    </div>
+  )
+}
+
+/** Fullscreen preview modal for an attached image. */
+function ImageLightbox(props: { readonly src: string; readonly alt: string; readonly onClose: () => void }) {
+  onMount(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return
+      event.preventDefault()
+      event.stopPropagation()
+      props.onClose()
+    }
+    document.addEventListener("keydown", onKeyDown, true)
+    onCleanup(() => document.removeEventListener("keydown", onKeyDown, true))
+  })
+  return (
+    <Portal>
+      <div class="sidechat-lightbox" role="dialog" aria-modal="true" aria-label={props.alt} onClick={() => props.onClose()}>
+        <img src={props.src} alt={props.alt} onClick={(event) => event.stopPropagation()} />
+      </div>
+    </Portal>
+  )
+}
+
+/** Attached images, files, and folders waiting in a composer. */
+function AttachmentStrip(props: { readonly model: Model; readonly composer: string }) {
+  const ctx = usePlugin()
+  const [preview, setPreview] = createSignal<{ src: string; alt: string } | undefined>()
+  const items = () => props.model.attachments(props.composer)
+  return (
+    <Show when={items().length > 0}>
+      <div class="sidechat-quotes sidechat-attachments">
+        <For each={items()}>
+          {(item) => (
+            <div class="sidechat-quote">
+              <Show
+                when={item.kind === "image" ? item : undefined}
+                fallback={
+                  <PathCard
+                    item={{
+                      name: item.name,
+                      mime: item.mime,
+                      path: item.path ?? item.name,
+                    }}
+                  />
+                }
+              >
+                {(image) => (
+                  <button
+                    type="button"
+                    class="sidechat-thumb"
+                    title={image().path ?? image().name}
+                    aria-label={ctx.t("attachment.preview")}
+                    onClick={() => setPreview({ src: image().dataUrl, alt: image().name })}
+                  >
+                    <img src={image().dataUrl} alt={image().name} />
+                  </button>
+                )}
+              </Show>
+              <button
+                type="button"
+                class="sidechat-quote-remove"
+                aria-label={ctx.t("attachment.remove")}
+                onClick={() => props.model.removeAttachment(props.composer, item.key)}
+              >
+                <ctx.ui.Icon name="outline-xmark" size="small" />
+              </button>
+            </div>
+          )}
+        </For>
+      </div>
+      <Show when={preview()}>
+        {(current) => <ImageLightbox src={current().src} alt={current().alt} onClose={() => setPreview(undefined)} />}
+      </Show>
+    </Show>
+  )
+}
+
 /** A composer's quote cards. Click one to comment on it; the × removes it. */
 function QuoteCards(props: { readonly model: Model; readonly composer: string; readonly onDone?: () => void }) {
   const ctx = usePlugin()
@@ -509,13 +620,26 @@ function CopyButton(props: { readonly text: string }) {
 
 // The app styles these data attributes in every theme, so a bubble here looks like one in the main chat.
 function UserBubble(props: {
-  readonly message: { text: string; metadata?: Record<string, unknown> }
+  readonly message: {
+    text: string
+    metadata?: Record<string, unknown>
+    files?: readonly PromptFileAttachment[]
+  }
   readonly pending?: boolean
   readonly runTop?: boolean
   readonly runBottom?: boolean
 }) {
   const ctx = usePlugin()
+  const [preview, setPreview] = createSignal<{ src: string; alt: string } | undefined>()
   const shown = () => shownOf(props.message)
+  const references = () => attachmentsOf(props.message)
+  const images = () =>
+    (props.message.files ?? []).flatMap((file) => {
+      if (!file.mime.startsWith("image/") || !file.data) return []
+      const src = file.data.startsWith("data:") ? file.data : `data:${file.mime};base64,${file.data}`
+      return [{ src, name: file.name ?? "image" }]
+    })
+  const hasAttachments = () => images().length > 0 || references().length > 0
   const copyText = () => shown().text.trim() || props.message.text.trim()
   return (
     <div
@@ -528,12 +652,39 @@ function UserBubble(props: {
         "--user-run-bottom": props.runBottom ? "1" : "0",
       }}
     >
+      <Show when={hasAttachments()}>
+        <div data-slot="user-message-attachments">
+          <For each={images()}>
+            {(image) => (
+              <div
+                data-slot="user-message-attachment"
+                data-type="image"
+                data-clickable=""
+                title={image.name}
+                onClick={() => setPreview({ src: image.src, alt: image.name })}
+              >
+                <img data-slot="user-message-attachment-image" src={image.src} alt={image.name} />
+              </div>
+            )}
+          </For>
+          <For each={references()}>{(item) => <PathCard item={item} />}</For>
+        </div>
+      </Show>
       <Show
         when={shown().text.trim()}
         fallback={
-          <div data-slot="user-message-comments">
-            <For each={shown().quotes}>{(item) => <QuoteCard quote={item} wide />}</For>
-          </div>
+          <>
+            <Show when={shown().quotes.length > 0}>
+              <div data-slot="user-message-comments">
+                <For each={shown().quotes}>{(item) => <QuoteCard quote={item} wide />}</For>
+              </div>
+            </Show>
+            <Show when={props.pending}>
+              <div data-slot="user-message-copy-wrapper" class="sidechat-msg-actions">
+                <span class="sidechat-pending-label">{ctx.t("message.pending")}</span>
+              </div>
+            </Show>
+          </>
         }
       >
         <div data-slot="user-message-body">
@@ -554,6 +705,9 @@ function UserBubble(props: {
             </Show>
           </div>
         </div>
+      </Show>
+      <Show when={preview()}>
+        {(current) => <ImageLightbox src={current().src} alt={current().alt} onClose={() => setPreview(undefined)} />}
       </Show>
     </div>
   )
@@ -1012,7 +1166,39 @@ export function ChatView(props: { readonly model: Model; readonly session: Mount
     setShowJump(false)
     model.send(props.session, transcript, sessionID())
   }
-  const sendable = () => !!model.draft(sessionID()).trim() || model.quotes(sessionID()).length > 0
+  const sendable = () =>
+    !!model.draft(sessionID()).trim() || model.quotes(sessionID()).length > 0 || model.attachments(sessionID()).length > 0
+
+  const [dragging, setDragging] = createSignal(false)
+  let dragDepth = 0
+  const onDragEnter = (event: DragEvent) => {
+    if (!event.dataTransfer?.types.length) return
+    dragDepth += 1
+    setDragging(true)
+  }
+  const onDragOver = (event: DragEvent) => {
+    if (!event.dataTransfer?.types.length) return
+    event.preventDefault()
+    event.dataTransfer.dropEffect = "copy"
+  }
+  const onDragLeave = () => {
+    dragDepth = Math.max(0, dragDepth - 1)
+    if (dragDepth === 0) setDragging(false)
+  }
+  const onDrop = (event: DragEvent) => {
+    dragDepth = 0
+    setDragging(false)
+    if (model.attachTransfer(props.session, sessionID(), event.dataTransfer, true)) {
+      event.preventDefault()
+      event.stopPropagation()
+      focusEnd()
+    }
+  }
+  const onPaste = (event: ClipboardEvent) => {
+    if (model.attachTransfer(props.session, sessionID(), event.clipboardData, false)) {
+      event.preventDefault()
+    }
+  }
 
   const focusEnd = () => {
     if (!input) return
@@ -1064,7 +1250,15 @@ export function ChatView(props: { readonly model: Model; readonly session: Mount
   }
 
   return (
-    <div class="sidechat" ref={root}>
+    <div
+      class="sidechat"
+      ref={root}
+      data-dragging={dragging() ? "" : undefined}
+      onDragEnter={onDragEnter}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+    >
       <div class="sidechat-stage">
         <div
           class="sidechat-scroll"
@@ -1168,7 +1362,8 @@ export function ChatView(props: { readonly model: Model; readonly session: Mount
         </For>
 
         {/* A question takes the composer's place until it is answered or dismissed, as in the main chat. */}
-        <div class="sidechat-composer" hidden={asking()}>
+        <div class="sidechat-composer" hidden={asking()} onPaste={onPaste}>
+          <AttachmentStrip model={model} composer={sessionID()} />
           <QuoteCards model={model} composer={sessionID()} onDone={focusEnd} />
           <textarea
             ref={input}
@@ -1255,7 +1450,8 @@ export function DraftView(props: { readonly model: Model; readonly session: Moun
   const busy = () => model.starting(props.session)
   let input: HTMLTextAreaElement | undefined
 
-  const sendable = () => !!model.draft(id()).trim() || model.quotes(id()).length > 0
+  const sendable = () =>
+    !!model.draft(id()).trim() || model.quotes(id()).length > 0 || model.attachments(id()).length > 0
   const send = () => {
     if (sendable() && !busy()) void model.fork(props.session)
   }
@@ -1264,11 +1460,48 @@ export function DraftView(props: { readonly model: Model; readonly session: Moun
     input.focus()
     input.setSelectionRange(input.value.length, input.value.length)
   }
+  const [dragging, setDragging] = createSignal(false)
+  let dragDepth = 0
+  const onDragEnter = (event: DragEvent) => {
+    if (!event.dataTransfer?.types.length) return
+    dragDepth += 1
+    setDragging(true)
+  }
+  const onDragOver = (event: DragEvent) => {
+    if (!event.dataTransfer?.types.length) return
+    event.preventDefault()
+    event.dataTransfer.dropEffect = "copy"
+  }
+  const onDragLeave = () => {
+    dragDepth = Math.max(0, dragDepth - 1)
+    if (dragDepth === 0) setDragging(false)
+  }
+  const onDrop = (event: DragEvent) => {
+    dragDepth = 0
+    setDragging(false)
+    if (model.attachTransfer(props.session, id(), event.dataTransfer, true)) {
+      event.preventDefault()
+      event.stopPropagation()
+      focusEnd()
+    }
+  }
+  const onPaste = (event: ClipboardEvent) => {
+    if (model.attachTransfer(props.session, id(), event.clipboardData, false)) {
+      event.preventDefault()
+    }
+  }
 
   onMount(focusEnd)
 
   return (
-    <div class="sidechat">
+    <div
+      class="sidechat"
+      data-dragging={dragging() ? "" : undefined}
+      onDragEnter={onDragEnter}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+    >
       <div class="sidechat-stage">
         <div class="sidechat-scroll">
           <div class="sidechat-log">
@@ -1282,7 +1515,8 @@ export function DraftView(props: { readonly model: Model; readonly session: Moun
         </div>
       </div>
       <div class="sidechat-dock">
-        <div class="sidechat-composer">
+        <div class="sidechat-composer" onPaste={onPaste}>
+          <AttachmentStrip model={model} composer={id()} />
           <QuoteCards model={model} composer={id()} onDone={focusEnd} />
           <textarea
             ref={input}
