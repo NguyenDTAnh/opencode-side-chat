@@ -2,7 +2,7 @@ import { readFile, stat } from "node:fs/promises"
 import { basename, extname } from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { createRegistry } from "./registry"
-import { SideChat, type InspectedPath, type State } from "./rpc"
+import { SideChat, cleanCard, type CardLink, type InspectedPath, type State } from "./rpc"
 import { ownMessages, PRIMER, primer, toMarkdown, UNUSED_AFTER, unused } from "./transcript"
 
 const MAX_INLINE_IMAGE_BYTES = 20 * 1024 * 1024
@@ -12,6 +12,14 @@ const IMAGE_MIMES: Record<string, string> = {
   ".jpeg": "image/jpeg",
   ".gif": "image/gif",
   ".webp": "image/webp",
+}
+
+/** The card as session metadata, which only takes JSON: an optional field it lacks is left out, never set to undefined. */
+function cardMetadata(card: CardLink): Record<string, string> {
+  const link: Record<string, string> = { cardID: card.cardID, kind: card.kind, title: card.title }
+  if (card.context) link.context = card.context
+  if (card.sourceAgent) link.sourceAgent = card.sourceAgent
+  return link
 }
 
 async function inspectPath(target: string): Promise<InspectedPath | undefined> {
@@ -65,20 +73,43 @@ export default Plugin.define({
       list: async (input) => prune((input as { parentID: string }).parentID),
 
       link: async (input) => {
-        const { parentID, sessionID } = input as { parentID: string; sessionID: string }
+        const {
+          parentID,
+          sessionID,
+          card: raw,
+          cardSeedText,
+        } = input as { parentID: string; sessionID: string; card?: unknown; cardSeedText?: unknown }
         const info = await ctx.session.get({ sessionID })
         if (info.fork?.sessionID !== parentID) throw new Error(`${sessionID} is not a fork of ${parentID}`)
+        const card = cleanCard(raw)
+        const seed = typeof cardSeedText === "string" ? cardSeedText.trim() : ""
         // The plugin API's update ignores `archived`, so the GUI archives the fork over HTTP.
-        await ctx.session.update({ sessionID, metadata: { ...info.metadata, sidechat: { parentID } } })
+        await ctx.session.update({
+          sessionID,
+          metadata: {
+            ...info.metadata,
+            sidechat: card ? { parentID, card: cardMetadata(card) } : { parentID },
+          },
+        })
         // A synthetic message after the inherited history keeps the parent's prompt cache usable.
         await ctx.session.synthetic({
           sessionID,
-          text: primer,
+          text: seed ? `${primer}\n\n${seed}` : primer,
           description: "Side chat",
           metadata: { [PRIMER]: true },
           resume: false,
         })
-        const chats = await registry.add(parentID, { sessionID, title: "", created: info.time.created })
+        // A side chat opened from a card is named after it, so its tab is readable and it is never pruned as unused.
+        const title = card?.title.slice(0, 80) ?? ""
+        if (title) {
+          await ctx.session.update({ sessionID, title: `Side chat: ${title}` }).catch(() => undefined)
+        }
+        const chats = await registry.add(parentID, {
+          sessionID,
+          title,
+          created: info.time.created,
+          ...(card ? { card } : {}),
+        })
         return publish(await state(parentID, chats))
       },
 

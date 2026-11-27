@@ -107,6 +107,65 @@
   box-shadow: var(--v2-elevation-raised);
   animation: sidechat-msg-in 120ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
+.sidechat-context-menu {
+  position: fixed;
+  z-index: 110;
+  min-width: 196px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid var(--v2-border-border-muted);
+  border-radius: 8px;
+  background: var(--v2-background-bg-layer-01);
+  box-shadow: var(--v2-elevation-floating);
+  font-family: var(--v2-font-family-sans);
+  animation: sidechat-msg-in 110ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.sidechat-context-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--v2-text-text-base);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 440;
+  line-height: 18px;
+  text-align: start;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 110ms ease;
+}
+.sidechat-context-menu-item > svg {
+  flex-shrink: 0;
+  color: var(--v2-icon-icon-muted);
+}
+.sidechat-context-menu-label {
+  flex: 1;
+}
+.sidechat-context-menu-keys {
+  margin-inline-start: 12px;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.sidechat-context-menu-keys:empty {
+  display: none;
+}
+.sidechat-context-menu-item:hover,
+.sidechat-context-menu-item:focus-visible {
+  outline: none;
+  background: var(--v2-overlay-simple-overlay-hover);
+}
+.sidechat-context-menu-item:hover > svg,
+.sidechat-context-menu-item:focus-visible > svg {
+  color: var(--v2-text-text-base);
+}
 .sidechat-jump {
   position: absolute;
   left: 50%;
@@ -152,6 +211,95 @@
   flex-direction: column;
   gap: 10px;
   padding: 16px 16px 28px;
+}
+
+/* A side chat opened from a Steer card: a clickable way back to the card, then the card's own context. */
+.sidechat-card-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--v2-border-border-muted);
+}
+.sidechat-card-banner-open {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+  margin: -3px -6px;
+  padding: 3px 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+.sidechat-card-banner-open:hover {
+  background: var(--v2-overlay-simple-overlay-hover);
+}
+.sidechat-card-banner-open:focus-visible {
+  outline: 2px solid var(--v2-border-border-focus);
+  outline-offset: 1px;
+}
+.sidechat-card-banner-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--v2-text-text-base);
+}
+.sidechat-flag-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--v2-text-text-muted);
+}
+.sidechat-flag-dot[data-kind="attention"] {
+  background: #e0ad58;
+}
+.sidechat-flag-dot[data-kind="decision"] {
+  background: #7aa2f7;
+}
+.sidechat-flag-dot[data-kind="bug"] {
+  background: #e26368;
+}
+.sidechat-card-seed {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+  border: 1px solid var(--v2-border-border-muted);
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--v2-text-text-muted);
+}
+.sidechat-card-seed-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 10px;
+  font-size: 11px;
+  color: var(--v2-text-text-faint);
+}
+.sidechat-card-seed-title {
+  color: var(--v2-text-text-base);
+  font-weight: 500;
+}
+.sidechat-card-seed-context {
+  white-space: pre-wrap;
+}
+.sidechat-card-empty {
+  margin: 0 2px;
+  color: var(--v2-text-text-faint);
+  font-size: 12px;
+  line-height: 1.5;
 }
 .sidechat-enter {
   animation: sidechat-msg-in 200ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
@@ -209,9 +357,11 @@
   min-width: 0;
 }
 .sidechat-text-part [data-slot="text-part-copy-wrapper"] {
-  height: 22px;
+  /* Tall enough for an icon button, and grows for the card-reply menu's labelled one. */
+  min-height: 22px;
   margin-top: 4px;
   gap: 2px;
+  align-items: center;
 }
 .sidechat-row {
   gap: 2px;
@@ -774,6 +924,7 @@ label.sidechat-option {
   .sidechat-ask,
   .sidechat-question,
   .sidechat-quote-toolbar,
+  .sidechat-context-menu,
   .sidechat-lightbox {
     animation: none;
   }
@@ -785,7 +936,8 @@ label.sidechat-option {
   .sidechat-composer,
   .sidechat-item,
   .sidechat-item-remove,
-  .sidechat-quote-remove {
+  .sidechat-quote-remove,
+  .sidechat-context-menu-item {
     transition: none;
   }
 }
@@ -793,6 +945,7 @@ label.sidechat-option {
 :root[data-motion="reduce"] .sidechat-ask,
 :root[data-motion="reduce"] .sidechat-question,
 :root[data-motion="reduce"] .sidechat-quote-toolbar,
+:root[data-motion="reduce"] .sidechat-context-menu,
 :root[data-motion="reduce"] .sidechat-lightbox {
   animation: none;
 }
@@ -804,7 +957,8 @@ label.sidechat-option {
 :root[data-motion="reduce"] .sidechat-composer,
 :root[data-motion="reduce"] .sidechat-item,
 :root[data-motion="reduce"] .sidechat-item-remove,
-:root[data-motion="reduce"] .sidechat-quote-remove {
+:root[data-motion="reduce"] .sidechat-quote-remove,
+:root[data-motion="reduce"] .sidechat-context-menu-item {
   transition: none;
 }
 .sidechat-composer-bar {

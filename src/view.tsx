@@ -1,4 +1,4 @@
-import { createKeyed, usePlugin, type IconName, type MountedSession } from "@opencode/plugin/gui"
+import { createKeyed, usePlugin, type IconName, type Live, type MountedSession } from "@opencode/plugin/gui"
 import type {
   PromptFileAttachment,
   SessionMessageAssistant,
@@ -17,10 +17,12 @@ import {
   onMount,
   Show,
   Switch,
+  type Accessor,
   type JSX,
 } from "solid-js"
 import { createStore } from "solid-js/store"
 import { Portal } from "solid-js/web"
+import type { DecisionCardsBridge } from "./bridge"
 import { FormCard } from "./form"
 import { questionsOf, type Answer } from "./forms"
 import { createTranscript } from "./live"
@@ -959,9 +961,18 @@ function Reasoning(props: { readonly part: SessionMessageAssistantReasoning; rea
   )
 }
 
+/** What a side chat opened from a Steer card can do with one of its answers. */
+interface CardReply {
+  /** Sends the answer to the card, and says so once Steer confirms it. */
+  send(text: string): void
+  /** Saves the answer into the card's draft, ready for a batch dispatch. */
+  draft(text: string): void
+}
+
 function Assistant(props: {
   readonly message: SessionMessageAssistant
   readonly onToMain?: (text: string) => void
+  readonly cardReply?: CardReply
 }) {
   const ctx = usePlugin()
   const streaming = () => props.message.time.completed === undefined
@@ -981,6 +992,26 @@ function Assistant(props: {
                     <Show when={!isLastStreaming()}>
                       <div data-slot="text-part-copy-wrapper" class="sidechat-msg-actions">
                         <CopyButton text={text().text.trim()} />
+                        <Show when={props.cardReply}>
+                          {(reply) => (
+                            <ctx.ui.Menu
+                              trigger="button"
+                              label={ctx.t("card.useAsReply")}
+                              icon="arrow-left"
+                              placement="bottom-start"
+                              items={[
+                                {
+                                  label: ctx.t("card.sendToCard"),
+                                  onSelect: () => reply().send(text().text.trim()),
+                                },
+                                {
+                                  label: ctx.t("card.saveDraft"),
+                                  onSelect: () => reply().draft(text().text.trim()),
+                                },
+                              ]}
+                            />
+                          )}
+                        </Show>
                         <Show when={props.onToMain}>
                           {(sendToMain) => (
                             <ctx.ui.Tooltip value={ctx.t("message.toMain")}>
@@ -1032,6 +1063,7 @@ function Message(props: {
   readonly runTop?: boolean
   readonly runBottom?: boolean
   readonly onToMain?: (text: string) => void
+  readonly cardReply?: CardReply
 }) {
   const ctx = usePlugin()
   return (
@@ -1047,7 +1079,7 @@ function Message(props: {
         )}
       </Match>
       <Match when={props.message.type === "assistant" && props.message}>
-        {(assistant) => <Assistant message={assistant()} onToMain={props.onToMain} />}
+        {(assistant) => <Assistant message={assistant()} onToMain={props.onToMain} cardReply={props.cardReply} />}
       </Match>
       <Match when={props.message.type === "shell" && props.message}>
         {(shell) => (
@@ -1067,12 +1099,41 @@ function Message(props: {
   )
 }
 
-export function ChatView(props: { readonly model: Model; readonly session: MountedSession; readonly tab: string }) {
+export function ChatView(props: {
+  readonly model: Model
+  readonly session: MountedSession
+  readonly tab: string
+  readonly decisionCards?: Accessor<Live<DecisionCardsBridge>>
+}) {
   const ctx = usePlugin()
   const model = props.model
   const sessionID = () => chatOf(props.tab) ?? ""
   const chat = () => model.find(props.session.id, sessionID())
   const data = () => props.session.server.data
+
+  // Steer, once it is loaded: this side chat can then show its card and send answers back to it.
+  const cards = () => {
+    const live = props.decisionCards?.()
+    return live?.status === "active" ? live.value : undefined
+  }
+
+  /** What this side chat's card offers for one of its answers, or undefined when it was not opened from a card. */
+  const cardReply = (): CardReply | undefined => {
+    const card = chat()?.card
+    const bridge = cards()
+    if (!card || !bridge) return undefined
+    return {
+      send(text) {
+        void bridge.sendCardReply(props.session, card.cardID, text).then((sent) => {
+          if (sent) ctx.toast.show({ title: ctx.t("card.replySent") })
+        }, model.fail)
+      },
+      draft(text) {
+        bridge.saveCardDraft(props.session, card.cardID, text)
+        ctx.toast.show({ title: ctx.t("card.draftSaved") })
+      },
+    }
+  }
 
   const transcript = createTranscript(props.session.server, sessionID(), () => chat()?.created)
 
@@ -1259,6 +1320,22 @@ export function ChatView(props: { readonly model: Model; readonly session: Mount
       onDragLeave={onDragLeave}
       onDrop={onDrop}
     >
+      <Show when={chat()?.card}>
+        {(card) => (
+          <div class="sidechat-card-banner">
+            <ctx.ui.Tooltip value={ctx.t("card.openInSteer")}>
+              <button
+                type="button"
+                class="sidechat-card-banner-open"
+                onClick={() => cards()?.focusCard(props.session, card().cardID)}
+              >
+                <span class="sidechat-flag-dot" data-kind={card().kind} aria-hidden="true" />
+                <span class="sidechat-card-banner-title">{card().title}</span>
+              </button>
+            </ctx.ui.Tooltip>
+          </div>
+        )}
+      </Show>
       <div class="sidechat-stage">
         <div
           class="sidechat-scroll"
@@ -1269,13 +1346,43 @@ export function ChatView(props: { readonly model: Model; readonly session: Mount
           }}
         >
           <div class="sidechat-log" ref={content} data-timeline="next">
+            <Show when={chat()?.card}>
+              {(card) => (
+                <div class="sidechat-card-seed">
+                  <div class="sidechat-card-seed-head">
+                    <ctx.ui.Tooltip value={ctx.t(`card.kind.${card().kind}`)}>
+                      <span
+                        class="sidechat-flag-dot"
+                        data-kind={card().kind}
+                        role="img"
+                        aria-label={ctx.t(`card.kind.${card().kind}`)}
+                      />
+                    </ctx.ui.Tooltip>
+                    <Show when={card().sourceAgent}>
+                      {(agent) => <span class="sidechat-card-seed-source">{agent()}</span>}
+                    </Show>
+                  </div>
+                  <div class="sidechat-card-seed-title">{card().title}</div>
+                  <Show when={card().context}>
+                    {(context) => <div class="sidechat-card-seed-context">{context()}</div>}
+                  </Show>
+                </div>
+              )}
+            </Show>
             <Show when={messages().length === 0}>
-              <div class="sidechat-hint sidechat-empty">
-                <span class="sidechat-empty-icon" aria-hidden="true">
-                  <ctx.ui.Icon name="speech-bubble" size="normal" />
-                </span>
-                <p>{ctx.t("empty.chat")}</p>
-              </div>
+              <Show
+                when={chat()?.card}
+                fallback={
+                  <div class="sidechat-hint sidechat-empty">
+                    <span class="sidechat-empty-icon" aria-hidden="true">
+                      <ctx.ui.Icon name="speech-bubble" size="normal" />
+                    </span>
+                    <p>{ctx.t("empty.chat")}</p>
+                  </div>
+                }
+              >
+                <p class="sidechat-card-empty">{ctx.t("card.emptyHint")}</p>
+              </Show>
             </Show>
             <For each={messages()}>
               {(message, index) => (
@@ -1285,6 +1392,7 @@ export function ChatView(props: { readonly model: Model; readonly session: Mount
                   runTop={message.type === "user" && messages()[index() - 1]?.type === "user"}
                   runBottom={message.type === "user" && messages()[index() + 1]?.type === "user"}
                   onToMain={(text) => model.toMain(props.session, sessionID(), text)}
+                  cardReply={cardReply()}
                 />
               )}
             </For>
@@ -1495,7 +1603,7 @@ export function DraftView(props: { readonly model: Model; readonly session: Moun
 
   return (
     <div
-      class="sidechat"
+      class="sidechat sidechat-draft"
       data-dragging={dragging() ? "" : undefined}
       onDragEnter={onDragEnter}
       onDragOver={onDragOver}

@@ -1,4 +1,4 @@
-import type { Chat } from "./rpc"
+import { cleanCard, type Chat } from "./rpc"
 
 /** The slice of the plugin's key-value storage the registry uses. */
 export interface Kv {
@@ -12,15 +12,13 @@ const sideKey = (sessionID: string) => `side/${sessionID}`
 
 function decode(value: unknown): Chat[] {
   if (!Array.isArray(value)) return []
-  return value.flatMap((item) =>
-    item &&
-    typeof item === "object" &&
-    typeof item.sessionID === "string" &&
-    typeof item.title === "string" &&
-    typeof item.created === "number"
-      ? [{ sessionID: item.sessionID, title: item.title, created: item.created }]
-      : [],
-  )
+  return value.flatMap((item) => {
+    if (!item || typeof item !== "object") return []
+    const { sessionID, title, created, card } = item as Record<string, unknown>
+    if (typeof sessionID !== "string" || typeof title !== "string" || typeof created !== "number") return []
+    const link = cleanCard(card)
+    return [{ sessionID, title, created, ...(link ? { card: link } : {}) }]
+  })
 }
 
 /**

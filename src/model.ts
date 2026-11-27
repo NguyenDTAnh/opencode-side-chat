@@ -1,8 +1,9 @@
 import { createKeyed, type Context, type SessionRef } from "@opencode/plugin/gui"
 import { onCleanup } from "solid-js"
 import { createStore, produce } from "solid-js/store"
+import type { SideChatCardSeed } from "./bridge"
 import type { Transcript } from "./live"
-import { SideChat, type Chat, type InspectedPath, type State } from "./rpc"
+import { SideChat, cleanCard, type Chat, type InspectedPath, type State } from "./rpc"
 import {
   lastAnswer,
   ownMessages,
@@ -34,8 +35,9 @@ export const sameModel = (a: ModelRef, b: ModelRef | undefined) =>
 export const tabOf = (sessionID: string) => `${CHAT}${sessionID}`
 export const chatOf = (tab: string) => (tab.startsWith(CHAT) ? tab.slice(CHAT.length) : undefined)
 
-// Selections inside fields and inside a side chat are not conversation text to start a new side chat with.
-const IGNORE = "input, textarea, select, [contenteditable=''], [contenteditable='true'], .sidechat"
+// Selections inside fields, inside a side chat, or inside our own context menu are not main conversation text.
+export const MAIN_SELECTION_IGNORE =
+  "input, textarea, select, [contenteditable=''], [contenteditable='true'], .sidechat, .sidechat-context-menu"
 
 /** The selected text outside fields, or "" when there is none worth using. */
 export function selectedText(within?: string): string {
@@ -43,7 +45,7 @@ export function selectedText(within?: string): string {
   if (!selection || selection.isCollapsed || selection.rangeCount === 0) return ""
   const node = selection.anchorNode
   const element = node instanceof Element ? node : node?.parentElement
-  if (within ? !element?.closest(within) : element?.closest(IGNORE)) return ""
+  if (within ? !element?.closest(within) : element?.closest(MAIN_SELECTION_IGNORE)) return ""
   return selection.toString().trim()
 }
 
@@ -233,6 +235,25 @@ async function fallbackInspect(
   )
 }
 
+/**
+ * What a side chat opened from a Steer card learns about it in its hidden primer: the flag, title, context, decision
+ * and options, so the model can answer questions about the card without the user repeating them.
+ */
+export function formatCardSeedText(card: SideChatCardSeed): string {
+  const lines = [
+    "This side chat was opened from a Steer card, so its answers can become the card's reply.",
+    `Kind: ${card.kind}`,
+    `Title: ${card.title}`,
+  ]
+  if (card.context) lines.push(`Context: ${card.context}`)
+  if (card.decision) lines.push(`Decision: ${card.decision}`)
+  if (card.options && card.options.length > 0) {
+    lines.push("Options:", ...card.options.map((option, index) => `${index + 1}. ${option}`))
+  }
+  if (card.sourceAgent) lines.push(`Source agent: ${card.sourceAgent}`)
+  return lines.join("\n")
+}
+
 /** Side chats by parent chat, the composer drafts, and every action on them. */
 export function createModel(ctx: Context) {
   const [chats, setChats] = createStore<Record<string, readonly Chat[]>>({})
@@ -303,6 +324,20 @@ export function createModel(ctx: Context) {
   const find = (parentID: string, sessionID: string) => chats[parentID]?.find((chat) => chat.sessionID === sessionID)
   const number = (parentID: string, sessionID: string) =>
     (chats[parentID]?.findIndex((chat) => chat.sessionID === sessionID) ?? -1) + 1
+
+  /** The side chat opened for one Steer card of this chat, if any. */
+  const sessionForCard = (parentID: string, cardID: string) =>
+    chats[parentID]?.find((chat) => chat.card?.cardID === cardID)?.sessionID
+
+  /** How many questions and answers the side chat of one card holds, so the card can show progress. */
+  function messageCountForCard(session: SessionRef, cardID: string): number {
+    const chat = chats[session.id]?.find((item) => item.card?.cardID === cardID)
+    if (!chat) return 0
+    const list = session.server.data.session.message.list(chat.sessionID)
+    return ownMessages(list, chat.created).filter(
+      (message) => message.type === "user" || message.type === "assistant",
+    ).length
+  }
 
   function title(parentID: string, sessionID: string) {
     const chat = find(parentID, sessionID)
@@ -375,14 +410,19 @@ export function createModel(ctx: Context) {
 
   /**
    * Starts a side chat. With a question it forks right away and asks it. Without one it opens the "New side chat"
-   * tab, which forks only when its first message goes out, so an unused side chat never leaves a fork behind.
+   * tab, seeded with `selection` (or the current main selection), which forks only when its first message goes out.
    */
-  function start(session: SessionRef | undefined, question?: string) {
+  function start(session: SessionRef | undefined, question?: string, selection?: string) {
     if (question?.trim()) return void fork(session, question.trim())
     if (!ready(session)) return
-    const selection = selectedText()
-    if (selection) addQuote(draftOf(session.id), selection, "main")
+    const text = (selection ?? selectedText()).trim()
+    if (text) {
+      const composer = draftOf(session.id)
+      const current = quotes[composer] ?? []
+      if (current.at(-1)?.text !== text) addQuote(composer, text, "main")
+    }
     ctx.layout.open(key(DRAFT), session, { tab: "select" })
+    requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".sidechat-draft textarea")?.focus())
   }
 
   /**
@@ -421,6 +461,64 @@ export function createModel(ctx: Context) {
     } catch (error) {
       if (forked && !find(session.id, forked)) void client.session.remove({ sessionID: forked }).catch(() => undefined)
       fail(error)
+    } finally {
+      setStarting(session.key, false)
+      progress.dismiss()
+    }
+  }
+
+  /**
+   * Opens the side chat linked to a Steer card, forking one seeded with the card's context when there is none. The user
+   * lands in a clean side chat and asks their own question; nothing is sent to the card on its own.
+   */
+  async function openForCard(session: SessionRef, card: SideChatCardSeed): Promise<string | undefined> {
+    if (!session.id || session.pending) return undefined
+    if (!chats[session.id]) {
+      const listed = await rpc(session)
+        .list({ parentID: session.id })
+        .catch((error: unknown) => {
+          fail(error)
+          return undefined
+        })
+      if (!listed) return undefined
+      put(listed)
+      archive(session, (listed as State).chats)
+    }
+
+    const clean = cleanCard(card)
+    const existing = clean && chats[session.id]?.find((chat) => chat.card?.cardID === clean.cardID)
+    if (existing) {
+      open(session, existing.sessionID)
+      return existing.sessionID
+    }
+    if (!clean || !ready(session) || starting[session.key]) return undefined
+
+    const data = session.server.data
+    const client = session.server.client
+    setStarting(session.key, true)
+    const progress = ctx.toast.show({ title: ctx.t("starting"), variant: "loading", persistent: true })
+    let forked: string | undefined
+    try {
+      const info = await client.session.fork({ sessionID: session.id })
+      forked = info.id
+      data.session.remember(info)
+      const linked = await rpc(session).link({
+        parentID: session.id,
+        sessionID: info.id,
+        card: clean,
+        cardSeedText: formatCardSeedText(card),
+      })
+      put(linked)
+      archive(session, (linked as State).chats)
+      open(session, info.id)
+      requestAnimationFrame(() =>
+        document.querySelector<HTMLTextAreaElement>(".sidechat-composer textarea")?.focus(),
+      )
+      return info.id
+    } catch (error) {
+      if (forked && !find(session.id, forked)) void client.session.remove({ sessionID: forked }).catch(() => undefined)
+      fail(error)
+      return undefined
     } finally {
       setStarting(session.key, false)
       progress.dismiss()
@@ -595,6 +693,9 @@ export function createModel(ctx: Context) {
     showList,
     start,
     fork,
+    openForCard,
+    sessionForCard,
+    messageCountForCard,
     starting: (session: SessionRef) => !!starting[session.key],
     send,
     remove,
